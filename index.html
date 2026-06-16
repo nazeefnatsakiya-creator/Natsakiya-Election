@@ -546,11 +546,27 @@ label{display:block;font-size:11px;font-weight:600;color:var(--muted);margin-bot
 // FIREBASE
 // ══════════════════════════════════════════
 const FB = "https://achdp-election-default-rtdb.firebaseio.com";
-const fbGet = async p => { try { const r = await fetch(FB+p+".json"); return r.ok ? r.json() : null; } catch { return null; } };
-const fbSet = async (p,d) => { try { await fetch(FB+p+".json",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(d)}); return true; } catch { return false; } };
-const fbPush = async (p,d) => { try { const r = await fetch(FB+p+".json",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(d)}); const j = await r.json(); return j.name; } catch { return null; } };
-const fbDel = async p => { try { await fetch(FB+p+".json",{method:"DELETE"}); return true; } catch { return false; } };
-const fbPatch = async (p,d) => { try { await fetch(FB+p+".json",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify(d)}); return true; } catch { return false; } };
+const fbGet = async p => { try { const r = await fetch(FB+p+".json"); if(!r.ok) return null; return await r.json(); } catch(e) { console.error('fbGet failed',p,e); return null; } };
+const fbSet = async (p,d) => { try { const r = await fetch(FB+p+".json",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(d)}); if(!r.ok){ console.error('fbSet failed',p, await r.text()); return false; } return true; } catch(e) { console.error('fbSet error',p,e); return false; } };
+const fbPush = async (p,d) => { try { const r = await fetch(FB+p+".json",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(d)}); if(!r.ok) return null; const j = await r.json(); return j.name; } catch(e) { console.error('fbPush error',p,e); return null; } };
+const fbDel = async p => { try { const r = await fetch(FB+p+".json",{method:"DELETE"}); return r.ok; } catch(e) { console.error('fbDel error',p,e); return false; } };
+const fbPatch = async (p,d) => { try { const r = await fetch(FB+p+".json",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify(d)}); return r.ok; } catch(e) { console.error('fbPatch error',p,e); return false; } };
+
+// Normalize a Firebase array-like value: Firebase returns sparse arrays as
+// objects ({0:.., 2:..}) instead of true arrays once any gap exists. This
+// forces it back into a real, dense array of the given length.
+function normalizeArray(val, length) {
+  const out = new Array(length).fill(null);
+  if (Array.isArray(val)) {
+    for (let i=0;i<length;i++) out[i] = val[i] !== undefined ? val[i] : null;
+  } else if (val && typeof val === 'object') {
+    Object.keys(val).forEach(k => {
+      const idx = parseInt(k);
+      if (!isNaN(idx) && idx < length) out[idx] = val[k];
+    });
+  }
+  return out;
+}
 
 // ══════════════════════════════════════════
 // STATE
@@ -788,8 +804,8 @@ async function addPosition() {
   const data = await fbGet(`/natsakiya/elections/${curElec.id}`);
   const positions = data.positions||[];
   positions.push({title, icon, level});
-  const tallies = data.votes?.tallies||[];
-  tallies.push([]);
+  const tallies = normalizeArray(data.votes?.tallies, positions.length-1);
+  tallies.push([0]); // new position starts with a placeholder slot so it's never null/empty
   await fbSet(`/natsakiya/elections/${curElec.id}/positions`, positions);
   await fbSet(`/natsakiya/elections/${curElec.id}/votes/tallies`, tallies);
   ['inp-posTitle','inp-posIcon','inp-posLevel'].forEach(id => document.getElementById(id).value='');
@@ -804,11 +820,11 @@ async function deletePosition(idx) {
   positions.splice(idx, 1);
   const candidates = (data.candidates||[]).filter(c => c && c.positionIdx !== idx)
     .map(c => ({...c, positionIdx: c.positionIdx > idx ? c.positionIdx-1 : c.positionIdx}));
-  const tallies = (data.votes?.tallies||[]);
+  const tallies = normalizeArray(data.votes?.tallies, (data.positions||[]).length);
   tallies.splice(idx, 1);
   await fbSet(`/natsakiya/elections/${curElec.id}/positions`, positions);
   await fbSet(`/natsakiya/elections/${curElec.id}/candidates`, candidates);
-  await fbSet(`/natsakiya/elections/${curElec.id}/votes/tallies`, tallies);
+  await fbSet(`/natsakiya/elections/${curElec.id}/votes/tallies`, tallies.map(t => (t==null||(Array.isArray(t)&&!t.length)) ? [0] : t));
   toast('🗑 Position deleted.');
   loadBuilderTab();
 }
@@ -980,7 +996,7 @@ function renderResults(data) {
     if (!posCands.length) return `<div class="result-pos"><h4>${pos.icon} ${pos.title}</h4><p style="font-size:12px;color:var(--muted)">No candidates</p></div>`;
     // Build index map: for each candidate in posCands, what is their original index among all approved candidates with positionIdx===pi?
     const allForPos = candidates.filter(c => c.positionIdx===pi);
-    const tallies = votes.tallies?.[pi]||[];
+    const tallies = normalizeArray(votes.tallies?.[pi], allForPos.length).map(v=>v==null?0:v);
     const maxV = Math.max(...(tallies.length ? tallies : [0]), 1);
     const leadIdx = tallies.length ? tallies.indexOf(Math.max(...tallies)) : -1;
     const leadCand = leadIdx >= 0 ? allForPos[leadIdx] : null;
@@ -1023,7 +1039,7 @@ function printResults() {
   const total = data.votes?.total||0;
   const rows = positions.map((pos,pi) => {
     const posCands = candidates.filter(c=>c.positionIdx===pi);
-    const t = data.votes?.tallies?.[pi]||posCands.map(()=>0);
+    const t = normalizeArray(data.votes?.tallies?.[pi], posCands.length).map(v=>v==null?0:v);
     const leadIdx = t.indexOf(Math.max(...t,0));
     const candRows = posCands.map((c,ci)=>`<tr><td>${c.name}</td><td>${c.dept}</td><td>${t[ci]||0}</td><td>${total>0?Math.round(((t[ci]||0)/total)*100):0}%</td><td>${ci===leadIdx&&(t[ci]||0)>0?'🏆 LEADING':''}</td></tr>`).join('');
     return `<h3>${pos.icon} ${pos.title}</h3><table border="1" cellpadding="6" cellspacing="0" style="width:100%;margin-bottom:16px;border-collapse:collapse;font-size:13px"><tr style="background:#f0f0f0"><th>Candidate</th><th>Department</th><th>Votes</th><th>%</th><th>Status</th></tr>${candRows}</table>`;
@@ -1213,19 +1229,30 @@ async function submitVote() {
   try {
     const el = curVoterElec;
     const data = await fbGet(`/natsakiya/elections/${el.id}`);
-    if (data.voterPins?.[curVoterPin]?.used) { toast('❌ This PIN was already used.'); btn.innerHTML='Submit'; btn.disabled=false; return; }
+    if (!data) { btn.innerHTML='❌ Error — Try again'; btn.disabled=false; toast('❌ Could not reach server. Try again.'); return; }
+    if (data.voterPins?.[curVoterPin]?.used) { toast('❌ This PIN was already used.'); btn.innerHTML='✅ Submit My Vote'; btn.disabled=false; return; }
+
     const positions = data.positions||[];
     const candidates = (data.candidates||[]).filter(c=>c&&c.approved);
     const votes = data.votes||{total:0,tallies:[]};
-    votes.total = (votes.total||0)+1;
-    positions.forEach((_,pi) => {
+    const rawTallies = votes.tallies;
+    const newTotal = (votes.total||0)+1;
+
+    // Build a clean, dense tallies array — never trust Firebase's shape directly
+    const tallies = positions.map((_, pi) => {
       const posCands = candidates.filter(c=>c.positionIdx===pi);
-      if (!votes.tallies[pi]) votes.tallies[pi] = posCands.map(()=>0);
+      const existingRaw = Array.isArray(rawTallies) ? rawTallies[pi] : (rawTallies && rawTallies[pi]);
+      const existing = normalizeArray(existingRaw, posCands.length).map(v => v==null ? 0 : v);
       const sel = voterSel[pi];
-      if (sel!==null && sel<posCands.length) votes.tallies[pi][sel] = (votes.tallies[pi][sel]||0)+1;
+      if (sel!==null && sel<posCands.length) existing[sel] = (existing[sel]||0)+1;
+      return existing;
     });
-    await fbSet(`/natsakiya/elections/${el.id}/votes`, votes);
-    await fbSet(`/natsakiya/elections/${el.id}/voterPins/${curVoterPin}`, {used:true, usedAt:Date.now()});
+
+    const setOk1 = await fbSet(`/natsakiya/elections/${el.id}/votes`, {total:newTotal, tallies});
+    if (!setOk1) { btn.innerHTML='❌ Error — Try again'; btn.disabled=false; toast('❌ Could not save vote. Try again.'); return; }
+
+    const setOk2 = await fbSet(`/natsakiya/elections/${el.id}/voterPins/${curVoterPin}`, {used:true, usedAt:Date.now()});
+    if (!setOk2) { console.error('Failed to mark PIN used, but vote was recorded.'); }
 
     // Summary
     document.getElementById('voterSummary').innerHTML = positions.map((pos,pi)=>{
@@ -1241,9 +1268,10 @@ async function submitVote() {
     window.scrollTo({top:0,behavior:'smooth'});
     launchConfetti();
   } catch(e) {
+    console.error('submitVote crashed', e);
     btn.innerHTML='❌ Error — Try again';
     btn.disabled = false;
-    toast('❌ Submit failed. Check internet.');
+    toast('❌ Submit failed: ' + (e.message||'unknown error'));
   }
 }
 
@@ -1320,7 +1348,7 @@ async function fetchResModal() {
   container.innerHTML = positions.map((pos,pi)=>{
     const posCands = candidates.filter(c=>c.positionIdx===pi);
     if (!posCands.length) return '';
-    const tallies = votes.tallies?.[pi]||posCands.map(()=>0);
+    const tallies = normalizeArray(votes.tallies?.[pi], posCands.length).map(v=>v==null?0:v);
     const maxV = Math.max(...tallies, 1);
     const leadIdx = tallies.indexOf(Math.max(...tallies));
     return `<div class="result-pos">
